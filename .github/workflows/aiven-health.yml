@@ -1,0 +1,43 @@
+name: Kumpukuume · Aiven health
+on:
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aiven-health.yml']
+permissions: {}
+concurrency:
+  group: aiven-health
+  cancel-in-progress: false
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check leaderboard and its PostgreSQL connection
+        env:
+          API: ${{ vars.LEADERBOARD_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$API" ]]; then
+            echo '::warning::Set LEADERBOARD_URL to your public HTTPS leaderboard origin in Actions variables. No database check performed.'
+            echo 'Not configured: LEADERBOARD_URL is missing. No database check performed.' >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+            exit 0
+          fi
+          if [[ ! "$API" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$ ]]; then
+            echo '::error::Use the public HTTPS origin only, not a database URL, password or path.'
+            exit 1
+          fi
+          # The leaderboard runs SELECT 1 against the live pool for every /health request.
+          for n in 1 2 3; do
+            if curl --proto '=https' --fail --silent --show-error --max-time 70 --connect-timeout 12 --max-filesize 4096 -H 'Cache-Control: no-cache' "${API%/}/health" | jq -e -s 'length == 1 and .[0].ok == true' >/dev/null; then
+              echo 'Leaderboard /health: PostgreSQL responded.' | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [[ $n -lt 3 ]]; then sleep 12; fi
+          done
+          echo '::error::No healthy response. Check the web service logs and Aiven service status.'
+          exit 1
