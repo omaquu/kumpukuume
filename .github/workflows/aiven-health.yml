@@ -1,7 +1,7 @@
 name: Kumpukuume · Aiven health
 on:
   schedule:
-    - cron: '37 6 * * *'
+    - cron: '37 6,18 * * *'
   workflow_dispatch:
   push:
     branches: [main]
@@ -21,7 +21,7 @@ jobs:
           CA: ${{ secrets.AIVEN_CA_PEM }}
         shell: python
         run: |
-          import os, sys, tempfile, subprocess, re
+          import os, sys, tempfile, subprocess, re, time, shutil, ssl
           from pathlib import Path
           from urllib.parse import urlsplit, unquote
           def stop(message):
@@ -29,11 +29,9 @@ jobs:
               sys.exit(1)
           uri, pem = os.environ.pop('URI','').strip(), os.environ.pop('CA','').strip()
           if not uri or not pem:
-              msg = 'Configure AIVEN_DATABASE_URL and AIVEN_CA_PEM in Actions secrets. No SQL ran.'
-              if os.environ.get('GITHUB_EVENT_NAME') == 'push':
-                  print('::warning::' + msg)
-                  sys.exit(0)
-              stop(msg)
+              stop('Missing Actions secret: ' + ', '.join(k for k,v in [('AIVEN_DATABASE_URL',uri),('AIVEN_CA_PEM',pem)] if not v) + '. No SQL ran.')
+          if not shutil.which('psql'):
+              stop('PostgreSQL client missing on runner.')
           try:
               db = urlsplit(uri)
               if (db.scheme not in ('postgres','postgresql') or not db.username or not db.password
@@ -44,17 +42,37 @@ jobs:
                   stop('Check Aiven Service URI and project CA certificate.')
               with tempfile.TemporaryDirectory() as d:
                   root = Path(d)/'ca.pem'
-                  root.write_text(pem.replace('\\n','\n')+'\n',encoding='ascii')
+                  pem = pem.replace('\\n','\n')
+                  try:
+                      ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
+                  except (ssl.SSLError, ValueError):
+                      stop('Invalid CA: use the entire Aiven project CA PEM certificate.')
+                  root.write_text(pem+'\n',encoding='ascii')
                   env = dict(PATH=os.environ['PATH'],PGHOST=db.hostname,PGPORT=str(db.port),
                              PGUSER=unquote(db.username),PGPASSWORD=unquote(db.password),
                              PGDATABASE=db.path[1:],PGSSLMODE='verify-full',PGSSLROOTCERT=str(root),
                              PGCONNECT_TIMEOUT='15',PGAPPNAME='kumpukuume-health',
                              PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000')
                   cmd = ['psql','-X','-w','-At','-v','ON_ERROR_STOP=1','-c','SELECT version();']
-                  r = subprocess.run(cmd,env=env,capture_output=True,timeout=35)
-                  v = re.match(rb'PostgreSQL ([0-9]+)',r.stdout)
-                  if r.returncode or not v:
-                      stop('PostgreSQL check failed. Verify service status, IP filtering, CA and login.')
-                  print('Verified TLS and read-only SQL: PostgreSQL '+v[1].decode())
+                  # Report only fixed diagnostic codes, never raw psql output.
+                  for attempt, delay in enumerate((0,10,25),1):
+                      time.sleep(delay)
+                      try:
+                          r = subprocess.run(cmd,env=env,capture_output=True,timeout=30)
+                      except subprocess.TimeoutExpired:
+                          continue
+                      v = re.match(rb'PostgreSQL ([0-9]+)',r.stdout)
+                      if r.returncode == 0 and v:
+                          print('::notice::Verified TLS and read-only SELECT version(): PostgreSQL '+v[1].decode()+', attempt '+str(attempt))
+                          break
+                      error = r.stderr.lower()
+                      if b'authentication failed' in error:
+                          stop('Aiven rejected the login. Check the Service URI.')
+                      if b'certificate verify failed' in error or b'does not match host' in error:
+                          stop('TLS validation failed. Check project CA and Service URI.')
+                      if b'no pg_hba.conf entry' in error:
+                          stop('Connection denied by database access policy. Check allowed sources.')
+                  else:
+                      stop('No successful query after three attempts. Check service power, network and IP filters.')
           except Exception:
               stop('Check the URI, CA, service accessibility and psql client.')
